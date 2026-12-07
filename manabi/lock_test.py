@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 from enum import Enum
 from multiprocessing.pool import ThreadPool
 from typing import Any, Dict
+from unittest import mock as unitmock
 from urllib import request
 from urllib.error import HTTPError
 
@@ -280,3 +281,223 @@ def test_postgres_lock(chaos, postgres_dsn):
         for res in pool.imap(run_postgres_lock_test, reqs):
             if res:
                 raise res
+
+
+def _make_lock_dict(
+    scope: str = "exclusive",
+    depth: str = "infinity",
+    timeout: float = 300,
+) -> dict[str, Any]:
+    return {
+        "root": "/",
+        "type": "write",
+        "scope": scope,
+        "depth": depth,
+        "owner": b"<owner>tester</owner>",
+        "timeout": timeout,
+        "principal": "tester",
+    }
+
+
+def _set_expire(storage: mlock.ManabiDbLockStorage, token: str, expire: float) -> None:
+    with storage._lock:
+        lock = storage._dict[token]
+        lock["expire"] = expire
+        storage._dict[token] = lock
+
+
+def test_get_lock_list_avoids_n_plus_one(postgres_dsn):
+    storage = mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=0.0)
+    storage._dict.cleanup()
+    try:
+        for i in range(50):
+            storage.create(f"/other/{i}/doc.docx", _make_lock_dict())
+
+        root_lock = storage.create("/dir", _make_lock_dict())
+        child_lock = storage.create("/dir/sub/file.docx", _make_lock_dict())
+
+        with unitmock.patch.object(
+            storage, "execute", wraps=storage.execute
+        ) as mock_execute:
+            children = storage.get_lock_list(
+                "/dir/sub/file.docx",
+                include_root=False,
+                include_children=True,
+                token_only=False,
+            )
+            assert children == []
+            # LOCK TABLE + 1 prefix SELECT (no full-table N+1 scan)
+            assert mock_execute.call_count == 2
+
+        with unitmock.patch.object(
+            storage, "execute", wraps=storage.execute
+        ) as mock_execute:
+            locks = storage.get_lock_list(
+                "/dir",
+                include_root=True,
+                include_children=True,
+                token_only=False,
+            )
+            assert {lock["token"] for lock in locks} == {
+                root_lock["token"],
+                child_lock["token"],
+            }
+            # LOCK TABLE + 1 URL2TOKEN SELECT + 1 batch ANY(%s) SELECT
+            assert mock_execute.call_count == 3
+    finally:
+        storage._dict.cleanup()
+
+
+def test_get_lock_list_hierarchy_and_special_chars(postgres_dsn):
+    storage = mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=0.0)
+    storage._dict.cleanup()
+    try:
+        root_lock = storage.create("/", _make_lock_dict())
+        ab_lock = storage.create("/a/b", _make_lock_dict())
+        ab_child = storage.create("/a/b/file.docx", _make_lock_dict())
+        abc_sibling = storage.create("/a/bc/file.docx", _make_lock_dict())
+        special_child = storage.create(
+            r"/dir_1/100%/sub\x/file.docx", _make_lock_dict()
+        )
+        wildcard_decoy = storage.create(
+            r"/dirX1/100abc/sub\x/file.docx", _make_lock_dict()
+        )
+        expired_child = storage.create("/a/b/expired.docx", _make_lock_dict())
+        _set_expire(storage, expired_child["token"], time.time() - 60)
+
+        # Dangling URL2TOKEN pointing to a non-existent token
+        storage._dict["URL2TOKEN:/a/b/dangling.docx"] = ["opaquelocktoken:missing"]
+
+        # Root "/" root-only vs children-only vs both
+        assert storage.get_lock_list(
+            "/", include_root=True, include_children=False, token_only=True
+        ) == [root_lock["token"]]
+
+        root_children = set(
+            storage.get_lock_list(
+                "/", include_root=False, include_children=True, token_only=True
+            )
+        )
+        assert root_children == {
+            ab_lock["token"],
+            ab_child["token"],
+            abc_sibling["token"],
+            special_child["token"],
+            wildcard_decoy["token"],
+        }
+        # Expired child was purged during traversal
+        assert expired_child["token"] not in storage._dict
+        assert "URL2TOKEN:/a/b/expired.docx" not in storage._dict
+
+        root_and_children = set(
+            storage.get_lock_list(
+                "/", include_root=True, include_children=True, token_only=True
+            )
+        )
+        assert root_and_children == root_children | {root_lock["token"]}
+
+        # Sibling prefix "/a/bc/file.docx" must not match children of "/a/b"
+        ab_children_full = storage.get_lock_list(
+            "/a/b", include_root=False, include_children=True, token_only=False
+        )
+        assert [lock["token"] for lock in ab_children_full] == [ab_child["token"]]
+        assert isinstance(ab_children_full[0]["owner"], bytes)
+
+        # SQL LIKE wildcards (_, %, \) must be matched literally
+        special_matches = storage.get_lock_list(
+            r"/dir_1/100%/sub\x",
+            include_root=False,
+            include_children=True,
+            token_only=True,
+        )
+        assert special_matches == [special_child["token"]]
+    finally:
+        storage._dict.cleanup()
+
+
+def test_cleanup_stale_locks(postgres_dsn):
+    storage = mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=0.0)
+    storage._dict.cleanup()
+    try:
+        active = storage.create("/active.docx", _make_lock_dict())
+        expired = storage.create("/expired.docx", _make_lock_dict())
+        _set_expire(storage, expired["token"], time.time() - 60)
+
+        infinite = storage.create("/infinite.docx", _make_lock_dict())
+        _set_expire(storage, infinite["token"], -1)
+
+        shared_active = storage.create("/shared.docx", _make_lock_dict(scope="shared"))
+        shared_expired = storage.create("/shared.docx", _make_lock_dict(scope="shared"))
+        _set_expire(storage, shared_expired["token"], time.time() - 120)
+
+        # Simulate pre-existing orphaned and empty URL2TOKEN entries
+        storage._dict["URL2TOKEN:/orphan.docx"] = ["opaquelocktoken:does-not-exist"]
+        storage._dict["URL2TOKEN:/empty.docx"] = []
+
+        deleted = storage.cleanup_stale_locks()
+        # 2 expired lock rows + 3 deleted URL2TOKEN rows (expired, orphan, empty)
+        assert deleted == 5
+
+        assert active["token"] in storage._dict
+        assert "URL2TOKEN:/active.docx" in storage._dict
+        assert infinite["token"] in storage._dict
+        assert "URL2TOKEN:/infinite.docx" in storage._dict
+
+        assert expired["token"] not in storage._dict
+        assert "URL2TOKEN:/expired.docx" not in storage._dict
+        assert "URL2TOKEN:/orphan.docx" not in storage._dict
+        assert "URL2TOKEN:/empty.docx" not in storage._dict
+
+        assert shared_expired["token"] not in storage._dict
+        assert shared_active["token"] in storage._dict
+        assert storage._dict["URL2TOKEN:/shared.docx"] == [shared_active["token"]]
+        assert storage.get_lock_list(
+            "/shared.docx", include_root=True, include_children=False, token_only=True
+        ) == [shared_active["token"]]
+    finally:
+        storage._dict.cleanup()
+
+
+def test_probabilistic_cleanup_stale_locks(postgres_dsn):
+    with pytest.raises(ValueError, match="cleanup_probability"):
+        mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=-0.1)
+    with pytest.raises(ValueError, match="cleanup_probability"):
+        mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=1.1)
+
+    storage = mlock.ManabiDbLockStorage(600, postgres_dsn, cleanup_probability=0.01)
+    storage._dict.cleanup()
+    try:
+        stale1 = storage.create("/stale1.docx", _make_lock_dict())
+        _set_expire(storage, stale1["token"], time.time() - 60)
+
+        # Above threshold -> stale lock is NOT cleaned up
+        with unitmock.patch("manabi.lock.random.random", return_value=0.5):
+            live = storage.create("/live.docx", _make_lock_dict())
+        assert stale1["token"] in storage._dict
+        assert "URL2TOKEN:/stale1.docx" in storage._dict
+
+        # Below threshold on create() -> stale lock IS cleaned up
+        with unitmock.patch("manabi.lock.random.random", return_value=0.005):
+            live2 = storage.create("/live2.docx", _make_lock_dict())
+        assert stale1["token"] not in storage._dict
+        assert "URL2TOKEN:/stale1.docx" not in storage._dict
+        assert live["token"] in storage._dict
+        assert live2["token"] in storage._dict
+
+        # Below threshold on refresh() -> stale lock IS cleaned up
+        stale2 = storage.create("/stale2.docx", _make_lock_dict())
+        _set_expire(storage, stale2["token"], time.time() - 60)
+        with unitmock.patch("manabi.lock.random.random", return_value=0.001):
+            storage.refresh(live["token"], timeout=120)
+        assert stale2["token"] not in storage._dict
+        assert "URL2TOKEN:/stale2.docx" not in storage._dict
+
+        # Below threshold on delete() -> stale lock IS cleaned up
+        stale3 = storage.create("/stale3.docx", _make_lock_dict())
+        _set_expire(storage, stale3["token"], time.time() - 60)
+        with unitmock.patch("manabi.lock.random.random", return_value=0.001):
+            storage.delete(live2["token"])
+        assert stale3["token"] not in storage._dict
+        assert "URL2TOKEN:/stale3.docx" not in storage._dict
+    finally:
+        storage._dict.cleanup()
