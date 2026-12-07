@@ -1,13 +1,15 @@
 import fcntl
 import json
+import random
 import shelve
 import threading
+import time
 import traceback
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from psycopg import (
     Connection as PsycopgConnection,
@@ -16,10 +18,16 @@ from psycopg import (
     OperationalError,
     connect,
 )
+from wsgidav import util
+from wsgidav.lock_man.lock_manager import lock_string, normalize_lock_root
 from wsgidav.lock_man.lock_storage import LockStorageDict
 from wsgidav.util import get_module_logger
 
 _logger = get_module_logger(__name__)
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class ManabiTimeoutMixin:
@@ -267,14 +275,22 @@ class ManabiPostgresDict(MutableMapping):
 class ManabiDbLockStorage(LockStorageDict, ManabiTimeoutMixin):
     _connection: PsycopgConnection
 
-    def __init__(self, refresh: float, postgres_dsn: str):
+    def __init__(
+        self,
+        refresh: float,
+        postgres_dsn: str,
+        cleanup_probability: float = 0.01,
+    ):
+        if not 0.0 <= cleanup_probability <= 1.0:
+            raise ValueError("cleanup_probability must be between 0.0 and 1.0.")
         super().__init__()
         self._postgres_dsn = postgres_dsn
+        self._cleanup_probability = cleanup_probability
         self.max_timeout = refresh / 2
         self.connect()
         # this is a cast
         self._lock: ManabiPostgresLock = ManabiPostgresLock(self)  # type: ignore
-        self._dict = ManabiPostgresDict(self, self._lock)
+        self._dict: ManabiPostgresDict = ManabiPostgresDict(self, self._lock)
 
     def connect(self):
         try:
@@ -305,7 +321,175 @@ class ManabiDbLockStorage(LockStorageDict, ManabiTimeoutMixin):
     def close(self):
         pass
 
+    def cleanup_stale_locks(self) -> int:
+        """Remove expired lock tokens and prune or delete orphaned URL mappings."""
+        now = time.time()
+        with self._lock:
+            cursor = self.execute(
+                """
+                DELETE FROM manabi_lock
+                WHERE token LIKE %s ESCAPE '\\'
+                  AND jsonb_typeof(data) = 'object'
+                  AND data ? 'expire'
+                  AND (data->>'expire')::double precision >= 0
+                  AND (data->>'expire')::double precision < %s
+                """,
+                ("opaquelocktoken:%", now),
+            )
+            deleted_locks = cursor.rowcount
+            cursor = self.execute(
+                """
+                DELETE FROM manabi_lock AS m
+                WHERE m.token LIKE %s ESCAPE '\\'
+                  AND jsonb_typeof(m.data) = 'array'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(m.data) AS elem
+                      JOIN manabi_lock AS t ON t.token = elem
+                  )
+                """,
+                ("URL2TOKEN:%",),
+            )
+            deleted_urls = cursor.rowcount
+            self.execute(
+                """
+                UPDATE manabi_lock AS m
+                SET data = COALESCE(
+                    (
+                        SELECT jsonb_agg(elem)
+                        FROM jsonb_array_elements_text(m.data) AS elem
+                        WHERE EXISTS (
+                            SELECT 1 FROM manabi_lock AS t WHERE t.token = elem
+                        )
+                    ),
+                    '[]'::jsonb
+                )
+                WHERE m.token LIKE %s ESCAPE '\\'
+                  AND jsonb_typeof(m.data) = 'array'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(m.data) AS elem
+                      WHERE NOT EXISTS (
+                          SELECT 1 FROM manabi_lock AS t WHERE t.token = elem
+                      )
+                  )
+                """,
+                ("URL2TOKEN:%",),
+            )
+        if deleted_locks or deleted_urls:
+            _logger.info(
+                "Cleaned up %d stale lock(s) and %d orphaned URL mapping(s)",
+                deleted_locks,
+                deleted_urls,
+            )
+        return deleted_locks + deleted_urls
+
+    def _maybe_cleanup_stale_locks(self) -> None:
+        if (
+            self._cleanup_probability > 0
+            and random.random() < self._cleanup_probability
+        ):
+            self.cleanup_stale_locks()
+
     def create(self, path, lock):
         with self._lock:
             self.set_timeout(lock)
-            super().create(path, lock)
+            res = super().create(path, lock)
+            self._maybe_cleanup_stale_locks()
+            return res
+
+    def refresh(self, token, *, timeout):
+        with self._lock:
+            res = super().refresh(token, timeout=timeout)
+            self._maybe_cleanup_stale_locks()
+            return res
+
+    def delete(self, token):
+        with self._lock:
+            res = super().delete(token)
+            self._maybe_cleanup_stale_locks()
+            return res
+
+    def _fetch_url_tokens(
+        self, key: str, *, include_root: bool, include_children: bool
+    ) -> list[str]:
+        if include_root and include_children:
+            child_prefix = f"{key.rstrip('/')}/"
+            cursor = self.execute(
+                """
+                SELECT token, data
+                FROM manabi_lock
+                WHERE token = %s OR token LIKE %s ESCAPE '\\'
+                """,
+                (key, f"{_escape_like(child_prefix)}%"),
+            )
+        elif include_children:
+            child_prefix = f"{key.rstrip('/')}/"
+            cursor = self.execute(
+                """
+                SELECT token, data
+                FROM manabi_lock
+                WHERE token LIKE %s ESCAPE '\\' AND token <> %s
+                """,
+                (f"{_escape_like(child_prefix)}%", key),
+            )
+        else:
+            cursor = self.execute(
+                "SELECT token, data FROM manabi_lock WHERE token = %s",
+                (key,),
+            )
+
+        root_tokens: list[str] = []
+        child_tokens: list[str] = []
+        for row_key, row_tokens in cursor.fetchall():
+            if not isinstance(row_tokens, list):
+                continue
+            if include_root and row_key == key:
+                root_tokens.extend(row_tokens)
+            elif include_children and util.is_child_uri(key, row_key):
+                child_tokens.extend(row_tokens)
+        return root_tokens + child_tokens
+
+    def _fetch_locks_by_token(self, tokens: list[str]) -> dict[str, dict[str, Any]]:
+        cursor = self.execute(
+            "SELECT token, data FROM manabi_lock WHERE token = ANY(%s)",
+            (tokens,),
+        )
+        locks_by_token: dict[str, dict[str, Any]] = {}
+        for tok, data in cursor.fetchall():
+            if isinstance(data, dict):
+                self._dict.encode_lock(data)
+                locks_by_token[tok] = data
+        return locks_by_token
+
+    def get_lock_list(self, path, *, include_root, include_children, token_only):
+        assert util.is_str(path)
+        assert path
+        assert path.startswith("/")
+        assert include_root or include_children
+
+        path = normalize_lock_root(path)
+        key = f"URL2TOKEN:{path}"
+        with self._lock:
+            all_tokens = self._fetch_url_tokens(
+                key, include_root=include_root, include_children=include_children
+            )
+            if not all_tokens:
+                return []
+
+            locks_by_token = self._fetch_locks_by_token(all_tokens)
+            now = time.time()
+            lock_list = []
+            for tok in all_tokens:
+                lock = locks_by_token.get(tok)
+                if lock is None:
+                    _logger.debug(f"Lock purged dangling: {tok}")
+                    continue
+                expire = float(lock["expire"])
+                if expire >= 0 and expire < now:
+                    _logger.debug(f"Lock timed-out({expire}): {lock_string(lock)}")
+                    super().delete(tok)
+                    continue
+                lock_list.append(lock["token"] if token_only else lock)
+
+            return lock_list
