@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.2
+
+### Performance
+
+* Improve lock handling in two ways ([`36d82df`](https://github.com/projectcaluma/manabi/commit/36d82df11a0cbb507c5003f57e8ea2c60f03c734))
+
 ## v2.0.1
 
 ### Fix
