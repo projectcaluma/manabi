@@ -1,3 +1,4 @@
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -262,6 +263,7 @@ class ManabiS3Provider(ManabiProvider):
             raise ValueError(f"Invalid root path: {root_folder}")
 
         self.root_folder_path = str(root_folder)
+        self.root_folder_path_real = os.path.realpath(root_folder)
         self.readonly = readonly
         if shadow:
             self.shadow = {k.lower(): v for k, v in shadow.items()}
